@@ -227,7 +227,7 @@ async function ask() {
   let result = null, error = null;
   try {
     const res = await fetch("/api/agent", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(60000) });
-    if (!res.ok || !res.body) { const j = await res.json().catch(() => ({})); throw { key: res.status === 429 ? "agentBusy" : j.error === "budget" ? "agentBudget" : "agentDown" }; }
+    if (!res.ok || !res.body) { const j = await res.json().catch(() => ({})); throw { key: j.error === "visitor" ? "agentVisitor" : res.status === 429 ? "agentBusy" : j.error === "budget" ? "agentBudget" : "agentDown" }; }
     const reader = res.body.pipeThrough(new TextDecoderStream()).getReader(); let buf = "";
     for (;;) {
       const { value, done } = await reader.read(); if (value) buf += value;

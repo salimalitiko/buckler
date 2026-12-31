@@ -1,6 +1,6 @@
 // Buckler core: chain access, command parsing, risk checks, swap building.
 // No DOM here, so everything can be unit tested.
-import { encodeFunctionData, decodeFunctionResult, parseAbi, getAddress, isAddress, parseUnits } from "viem";
+import { encodeFunctionData, decodeFunctionResult, parseAbi, getAddress, isAddress, keccak256, parseUnits } from "viem";
 
 export const CHAIN = {
   id: 19480, hex: "0x4c18", name: "QMS Testnet",
@@ -32,6 +32,8 @@ const ABI = parseAbi([
   "function feeToSetter() view returns (address)",
   "function getThreshold() view returns (uint256)",
   "function getOwners() view returns (address[])",
+  "function getModulesPaginated(address,uint256) view returns (address[],address)",
+  "function implementation() view returns (address)",
   "function balanceOf(address) view returns (uint256)",
   "function allowance(address,address) view returns (uint256)",
   "function approve(address,uint256) returns (bool)",
@@ -137,6 +139,37 @@ export function directCommand(raw) {
 /* ---------- Risk checks ---------- */
 const SLOT_ADMIN = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103";
 const SLOT_IMPL = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const SLOT_BEACON = "0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50";
+// EIP-1167 minimal proxy. Anything after the standard bytes is data for the logic contract.
+const CLONE = /^0x363d3d373d3d3d363d73([0-9a-f]{40})5af43d82803e903d91602b57fd5bf3/i;
+const cloneTarget = (code) => { const m = code.match(CLONE); return m ? getAddress("0x" + m[1].toLowerCase()) : null; };
+const isWalletCode = (code) => code === "0x" || code.startsWith("0xef0100");
+
+// keccak256 of the runtime code of official Safe releases. Any contract can answer getThreshold() and
+// getOwners(), so the answers count only when both the proxy and its singleton run this exact code.
+// Source: the npm packages @gnosis.pm/safe-contracts (1.1.1, 1.3.0), @safe-global/safe-contracts (1.4.1) and
+// @safe-global/safe-smart-account (1.5.0), compared with the code hashes in @safe-global/safe-deployments 1.37.68.
+const SAFE_PROXIES = new Set([
+  "0xaea7d4252f6245f301e540cfbee27d3a88de543af8e49c5c62405d5499fab7e5", // 1.1.1
+  "0xb89c1b3bdf2cf8827818646bce9a8f6e372885f8c55e5c07acbd307cb133b000", // 1.3.0
+  "0xd7d408ebcd99b2b70be43e20253d6d92a8ea8fab29bd3be7f55b10032331fb4c", // 1.4.1
+  "0x4e381985ca68b3e5d27b4425fa581c19cf33146d3f887a3cfca96f55528ea46f", // 1.5.0
+]);
+const SAFE_SINGLETONS = new Set([
+  "0x56b8be58b5ad629a621593a2e5e5e8e9a28408dc06e95597497b303902772e45", // 1.1.1
+  "0xbba688fbdb21ad2bb58bc320638b43d94e7d100f6f3ebaab0a4e4de6304b1c2e", // 1.3.0
+  "0x21842597390c4c6e3c1239e434a682b054bd9548eee5e9b1d6a4482731023c0f", // 1.3.0 L2
+  "0x1fe2df852ba3299d6534ef416eefa406e56ced995bca886ab7a553e6d0c5e1c4", // 1.4.1
+  "0xb1f926978a0f44a2c0ec8fe822418ae969bd8c3f18d61e5103100339894f81ff", // 1.4.1 L2
+  "0xdda019cbd7c867a533a2a86e5c53434fdc50b13122b5a5ddb4a8df61b31c20f2", // 1.5.0
+  "0x180193227186ccb85316c94db1f0d156ed932b14712cfaac78901899178572dc", // 1.5.0 L2
+]);
+const SENTINEL = "0x0000000000000000000000000000000000000001"; // start of a Safe's module list
+async function isRealSafe(rpc, address, code) {
+  if (!SAFE_PROXIES.has(keccak256(code))) return false;
+  const singleton = word(await rpc.call("eth_getStorageAt", [address, "0x0", "latest"]));
+  return SAFE_SINGLETONS.has(keccak256(await rpc.call("eth_getCode", [singleton, "latest"])));
+}
 const word = (w) => { const h = String(w || "0x").slice(2).padStart(64, "0"); return getAddress("0x" + h.slice(24)); };
 const RANK = { ok: 0, info: 0, warn: 1, unknown: 2, high: 3 };
 export const worst = (levels) => levels.reduce((a, b) => (RANK[b] > RANK[a] ? b : a), "ok");
@@ -144,23 +177,27 @@ export const worst = (levels) => levels.reduce((a, b) => (RANK[b] > RANK[a] ? b 
 async function describeController(rpc, address, role) {
   if (address === ZERO) return { role, address, type: "renounced" };
   const code = await rpc.call("eth_getCode", [address, "latest"]);
-  if (code === "0x" || code.startsWith("0xef0100")) {
+  if (isWalletCode(code)) {
     const nonce = BigInt(await rpc.call("eth_getTransactionCount", [address, "latest"]));
     return { role, address, type: "wallet", exposed: nonce > 0n };
   }
   const [threshold, owners] = [await rpc.read(address, "getThreshold"), await rpc.read(address, "getOwners")];
-  if (threshold !== undefined && owners?.length) {
+  const claimsMultisig = threshold !== undefined && owners?.length > 0;
+  if (claimsMultisig && (await isRealSafe(rpc, address, code))) {
+    // Modules can act for a Safe without collecting any signatures.
+    const modules = await rpc.read(address, "getModulesPaginated", [SENTINEL, 50n]);
     const nonces = await Promise.all(owners.slice(0, 20).map((o) => rpc.call("eth_getTransactionCount", [o, "latest"])));
-    return { role, address, type: "multisig", threshold: Number(threshold), owners: owners.length, exposed: nonces.filter((n) => BigInt(n) > 0n).length };
+    return { role, address, type: "multisig", threshold: Number(threshold), owners: owners.length, exposed: nonces.filter((n) => BigInt(n) > 0n).length, modules: modules ? modules[0].length : null };
   }
   const inner = await rpc.read(address, "owner");
   if (inner && inner !== ZERO && inner !== address) {
     const c = (await rpc.call("eth_getCode", [inner, "latest"]));
-    if (c === "0x" || c.startsWith("0xef0100")) {
+    if (isWalletCode(c)) {
       const nonce = BigInt(await rpc.call("eth_getTransactionCount", [inner, "latest"]));
       return { role, address: inner, type: "wallet", exposed: nonce > 0n, via: address };
     }
   }
+  if (claimsMultisig) return { role, address, type: "unverifiedMultisig", threshold: Number(threshold), owners: owners.length };
   return { role, address, type: "contract" };
 }
 
@@ -173,13 +210,14 @@ async function canCall(rpc, from, to, data) {
 
 export async function assess(rpc, address, { fetchFn = (...a) => fetch(...a), label, onProgress = () => {} } = {}) {
   address = getAddress(address);
-  const out = { address, label: label || null, kind: "contract", findings: [], controllers: [], level: "ok" };
+  const out = { address, label: label || null, kind: "contract", findings: [], controllers: [], behind: [], level: "ok" };
   const add = (id, level, params = {}) => out.findings.push({ id, level, ...params });
   const source = readSource(fetchFn, address);
+  let clone = null;
   try {
     const [code, head] = await Promise.all([rpc.call("eth_getCode", [address, "latest"]), rpc.call("eth_getBlockByNumber", ["latest", false])]);
     out.block = Number(head.number); out.time = head.timestamp ? Number(head.timestamp) * 1000 : Date.now();
-    if (code === "0x" || code.startsWith("0xef0100")) {
+    if (isWalletCode(code)) {
       out.kind = "wallet";
       const nonce = BigInt(await rpc.call("eth_getTransactionCount", [address, "latest"]));
       add("isWallet", "info");
@@ -188,14 +226,26 @@ export async function assess(rpc, address, { fetchFn = (...a) => fetch(...a), la
       return out;
     }
     onProgress("found");
-    const [adminW, implW, owner, setter, name, symbol, domain, nonceOf] = await Promise.all([
-      rpc.call("eth_getStorageAt", [address, SLOT_ADMIN, "latest"]), rpc.call("eth_getStorageAt", [address, SLOT_IMPL, "latest"]),
+    const [adminW, implW, beaconW, owner, setter, name, symbol, domain, nonceOf] = await Promise.all([
+      rpc.call("eth_getStorageAt", [address, SLOT_ADMIN, "latest"]), rpc.call("eth_getStorageAt", [address, SLOT_IMPL, "latest"]), rpc.call("eth_getStorageAt", [address, SLOT_BEACON, "latest"]),
       rpc.read(address, "owner"), rpc.read(address, "feeToSetter"), rpc.read(address, "name"), rpc.read(address, "symbol"),
       rpc.read(address, "DOMAIN_SEPARATOR"), rpc.read(address, "nonces", [PROBE]),
     ]);
-    const impl = word(implW), admin = word(adminW);
+    const impl = word(implW), admin = word(adminW), beacon = word(beaconW), changeable = impl !== ZERO || beacon !== ZERO;
+    const [beaconImpl, beaconOwner] = beacon === ZERO ? [] : await Promise.all([rpc.read(beacon, "implementation"), rpc.read(beacon, "owner")]);
+    // Collect the code that really runs: a clone's target, the implementation, and the beacon's implementation.
     let logic = code;
-    if (impl !== ZERO) logic += await rpc.call("eth_getCode", [impl, "latest"]);
+    clone = cloneTarget(code);
+    const queue = [clone, impl, beaconImpl].filter((a) => a && a !== ZERO), seen = new Set([address]);
+    while (queue.length) {
+      const a = queue.shift();
+      if (seen.has(a)) continue;
+      if (seen.size > 8) throw new Error("too many proxies");
+      seen.add(a); out.behind.push({ part: "logic", address: a });
+      const c = await rpc.call("eth_getCode", [a, "latest"]), next = cloneTarget(c);
+      logic += c; if (next) queue.push(next);
+    }
+    if (beacon !== ZERO) out.behind.push({ part: "beacon", address: beacon });
 
     const listed = Object.values(TOKENS).some((x) => x.address === address);
     if (tidyName(name) && tidyName(symbol)) {
@@ -204,8 +254,9 @@ export async function assess(rpc, address, { fetchFn = (...a) => fetch(...a), la
       if (!listed && Object.hasOwn(TOKENS, like)) add("lookalike", "warn", { symbol: like });
     }
 
-    const roleHolders = [admin !== ZERO && ["upgrade", admin], owner !== undefined && ["owner", owner], setter !== undefined && ["fee", setter]].filter(Boolean);
+    const roleHolders = [admin !== ZERO && ["upgrade", admin], beacon !== ZERO && beaconOwner !== undefined && ["beacon", beaconOwner], owner !== undefined && ["owner", owner], setter !== undefined && ["fee", setter]].filter(Boolean);
     out.controllers.push(...(await Promise.all(roleHolders.map(([role, a]) => describeController(rpc, a, role)))));
+    if (beacon !== ZERO && beaconOwner === undefined) out.controllers.push({ role: "beacon", address: beacon, type: "contract" });
     onProgress("control");
 
     const canMint = logic.includes("40c10f19"), canPause = logic.includes("8456cb59"), roles = logic.includes("91d14854");
@@ -214,11 +265,11 @@ export async function assess(rpc, address, { fetchFn = (...a) => fetch(...a), la
     if (canMint) {
       const data = encode("mint", [PROBE, 1n]);
       const [anyone, byOwner, cap] = await Promise.all([canCall(rpc, PROBE, address, data), owner && owner !== ZERO ? canCall(rpc, owner, address, data) : false, rpc.read(address, "cap")]);
-      mint = { who: anyone ? "anyone" : byOwner ? "owner" : owner === ZERO ? "none" : "unknown", capped: cap !== undefined };
+      mint = { who: anyone ? "anyone" : byOwner ? "owner" : "unknown", ownerGone: owner === ZERO, capped: cap !== undefined };
     }
 
     for (const c of out.controllers) {
-      const powers = c.role === "upgrade" ? ["upgrade"] : c.role === "owner" ? [canMint && mint.who !== "anyone" && "mint", canPause && "pause", impl !== ZERO && "upgrade"].filter(Boolean) : [];
+      const powers = c.role === "upgrade" || c.role === "beacon" ? ["upgrade"] : c.role === "owner" ? [canMint && mint.who !== "anyone" && "mint", canPause && "pause", impl !== ZERO && "upgrade"].filter(Boolean) : [];
       const strong = powers.length > 0;
       if (c.type === "renounced") add("renounced", "ok", { role: c.role });
       else if (c.type === "wallet") {
@@ -226,26 +277,34 @@ export async function assess(rpc, address, { fetchFn = (...a) => fetch(...a), la
         if (c.exposed) add("controllerKeyExposed", "warn", { address: c.address });
       } else if (c.type === "multisig") {
         add("multisig", c.threshold > 1 ? "ok" : strong ? "high" : "warn", { role: c.role, m: c.threshold, n: c.owners });
+        if (c.modules !== 0) add("safeModules", "warn", { count: c.modules });
         if (c.exposed) add("signersExposed", "info", { count: c.exposed, n: c.owners });
-      } else add("contractController", "warn", { role: c.role, address: c.address });
+      } else if (c.type === "unverifiedMultisig") add("multisigUnverified", c.threshold > 1 || !strong ? "warn" : "high", { role: c.role, address: c.address, m: c.threshold, n: c.owners });
+      else add("contractController", "warn", { role: c.role, address: c.address });
     }
-    if (impl !== ZERO) add("upgradeable", admin === ZERO && owner === undefined ? "warn" : "info");
-    if (mint) add("canMint", mint.who === "anyone" ? "high" : mint.who === "none" ? "info" : "warn", mint);
-    if (canPause) add("canPause", owner === ZERO ? "info" : "warn");
+    // Giving up ownership does not prove that nobody can upgrade, so only a controller still in place counts as visible.
+    if (changeable) add("upgradeable", out.controllers.some((c) => ["upgrade", "beacon", "owner"].includes(c.role) && c.type !== "renounced") ? "info" : "warn");
+    if (mint) add("canMint", mint.who === "anyone" ? "high" : "warn", mint);
+    if (canPause) add("canPause", "warn", { ownerGone: owner === ZERO });
     if (roles) add("roles", "warn");
     if (domain !== undefined && nonceOf !== undefined) add("permit", "info");
-    if (!out.controllers.length && !roles && impl === ZERO) add("noAdminFound", "ok");
+    if (!out.controllers.length && !roles && !changeable) add("noAdminFound", "ok");
   } catch { add("checkFailed", "unknown"); }
 
   // If the explorer is down, the check is incomplete. It is never reported as fine.
-  const src = await source;
-  if (!src) add("explorerDown", "unknown");
-  else if (!src.is_verified) add("notVerified", "warn");
-  else {
-    if (src.is_changed_bytecode) add("codeChanged", "warn");
-    if (src.is_fully_verified === true) add("verifiedFull", "ok"); else add("verifiedPartial", "info");
-    if (src.name) out.name = tidyName(src.name);
-  }
+  // A verified proxy says nothing about the code behind it, so every contract involved is looked up.
+  const [own, ...others] = await Promise.all([source, ...out.behind.map((b) => readSource(fetchFn, b.address))]);
+  const addSource = (src, where = {}) => {
+    if (!src) return add("explorerDown", "unknown", where);
+    if (!src.is_verified) return add("notVerified", "warn", where);
+    if (src.is_changed_bytecode) add("codeChanged", "warn", where);
+    if (src.is_fully_verified === true) add("verifiedFull", "ok", where); else add("verifiedPartial", "info", where);
+  };
+  // A clone is a fixed, standard forwarder with nothing to read. Only the code it points to matters.
+  if (!clone) addSource(own);
+  others.forEach((src, i) => addSource(src, out.behind[i]));
+  const named = own?.is_verified && own.name ? own : clone && others[0]?.is_verified ? others[0] : null;
+  if (named?.name) out.name = tidyName(named.name);
   onProgress("source");
   out.level = worst(out.findings.map((f) => f.level));
   return out;

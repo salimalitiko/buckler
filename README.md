@@ -24,7 +24,7 @@ If the network cannot be read, the result is "Check incomplete", never "No risk 
 - A transfer is refused unless the person typed the recipient address in the chat.
 - Contract names and transaction data are treated as untrusted.
 - Every transaction still needs a dry run and a signature in the person's own wallet.
-- Requests are limited per visitor, and model spending has a daily and a monthly cap.
+- Requests are limited per visitor, and model spending has a daily cap per visitor, plus a daily and a monthly cap for everyone. The money is set aside before the model runs, so parallel or dropped requests are still counted.
 
 ## How the risk level is set
 
@@ -34,8 +34,10 @@ The most serious finding decides the result. The app shows the rule under "Why t
 | --- | --- |
 | High risk | One wallet can mint, pause or replace the code, anyone can mint, or a swap moves the price by 15% or more |
 | Check incomplete | The network or QMSScan did not answer |
-| Be careful | For example a visible controller key, unverified code, a copied token symbol, or an active mint or pause power |
+| Be careful | For example a visible controller key, unverified code, a copied token symbol, a mint or pause function, a multisig we could not verify, or a multisig with modules |
 | No risk found | None of the rules matched |
+
+The code behind a proxy, a beacon or an EIP-1167 clone is checked too, and so is its verified source. A multisig counts as one only when its code matches an official Safe release (1.1.1, 1.3.0, 1.4.1 or 1.5.0).
 
 Who can mint is tested with read-only calls. A partial source match is shown as partial, never as full. Verified source means the code can be read, not that it is safe.
 

@@ -6,7 +6,7 @@
   "description": "Check who controls a contract before you sign, on QMS",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test test/core.test.mjs test/agent.test.mjs"
+    "test": "node --test test/core.test.mjs test/risk.test.mjs test/agent.test.mjs test/endpoint.test.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.25.0",

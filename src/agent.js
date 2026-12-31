@@ -76,6 +76,7 @@ export function validateAction(input, userTexts) {
 
 const summarise = (r) => ({
   address: r.address, token_name_set_by_creator: r.token ? clean(`${r.token.name} (${r.token.symbol})`, 50) : undefined, listed_test_token: r.token?.listed, contract_name: r.name ? clean(r.name, 40) : undefined, checked_at_block: r.block, kind: r.kind, risk_level: t.level[r.level],
+  code_behind_it: r.behind.length ? r.behind : undefined,
   controllers: r.controllers.map((c) => ({ role: c.role, address: c.address, type: c.type })),
   findings: r.findings.map((f) => ({ severity: f.level, text: t.f[f.id](f) })),
 });
@@ -155,7 +156,7 @@ export function cleanRequest(body) {
   return { messages, account, card };
 }
 
-export async function runAgent({ client, rpc, fetchFn, request, onStep = () => {}, onUsage = () => {} }) {
+export async function runAgent({ client, rpc, fetchFn, request, onStep = () => {}, onUsage = () => {}, stopped = () => false }) {
   const { messages, account, card } = request;
   const userTexts = messages.filter((m) => m.role === "user").map((m) => m.content);
   const out = { action: null, checked: new Set() };
@@ -163,6 +164,7 @@ export async function runAgent({ client, rpc, fetchFn, request, onStep = () => {
   const convo = [...messages], seen = [SYSTEM, account || "", ...messages.map((m) => m.content)];
   let text = "";
   for (let turn = 0; turn < MAX_TURNS; turn++) {
+    if (stopped()) break; // the visitor left, so do not pay for another turn
     const last = turn === MAX_TURNS - 1;
     const res = await client.messages.create({
       model: MODEL, max_tokens: 1500, messages: convo, tools: TOOLS, ...(last ? { tool_choice: { type: "none" } } : {}),

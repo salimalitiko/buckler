@@ -8,6 +8,13 @@ const PAIR = "0x4b27678442acd1c273dba99e250efdc6feebdb10";
 export function answer(method, params, opt = {}) {
   const rev = { error: { code: 3, message: "execution reverted" } }, ok = (result) => ({ result });
   const st = opt.state || {};
+  // Extra contracts for one test: { "0x…": { code, slots: { slot: address }, calls: { selector: hex } } }
+  const own = opt.world?.[lc((method === "eth_call" ? params[0].to : params[0]) || "")];
+  if (own) {
+    if (method === "eth_getCode") return ok(own.code);
+    if (method === "eth_getStorageAt") return ok("0x" + w(own.slots?.[params[1]] ?? 0));
+    if (method === "eth_call") { const hit = own.calls?.[params[0].data.slice(0, 10)]; return hit ? ok(hit) : rev; }
+  }
   if (method === "eth_chainId") return ok("0x4c18");
   if (method === "eth_getCode") { const a = lc(params[0]);
     if (opt.fake?.[a]) return ok("0x6080"); if ([lc(TOKENS.USDC.address), lc(TOKENS.USDT.address)].includes(a)) return ok("0x608040" + "40c10f19" + "d505accf");
@@ -47,6 +54,8 @@ export function answer(method, params, opt = {}) {
 export const mockFetch = (opt) => async (url, init) => {
   if (String(url).includes("/api/v2/")) {
     if (opt?.explorerDown) return { ok: false, status: 500, json: async () => ({}) };
+    const custom = opt?.world?.[lc(String(url).split("/").pop())];
+    if (custom) return custom.verified === null ? { ok: false, status: 500, json: async () => ({}) } : { ok: true, status: 200, json: async () => ({ is_verified: custom.verified ?? true, is_fully_verified: true, name: custom.name }) };
     const full = lc(String(url)).includes(lc(QWAP.factory));
     return { ok: true, status: 200, json: async () => ({ is_verified: true, is_fully_verified: full, is_partially_verified: !full, name: full ? "QwapFactory" : lc(String(url)).includes(lc(QWAP.router)) ? "QwapRouter" : "MintableERC20" }) };
   }
